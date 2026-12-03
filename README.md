@@ -216,3 +216,7 @@ Xem chi tiết tại `CHANGES_2.6.0.md`.
 ### PTZ EZVIZ/Hikvision
 
 Từ v2.5.1, `ptz_protocol:auto` dùng **HCNetSDK local** và lazy-start worker khi có lệnh PTZ đầu tiên. Điều này tránh phụ thuộc endpoint ISAPI mà một số firmware EZVIZ không cung cấp. Chỉ đặt `ptz_protocol:isapi` nếu bạn đã xác nhận firmware hỗ trợ `/ISAPI/PTZCtrl/...`.
+
+## Khắc phục TTS lỗi 29 / Wyoming MP3 không tồn tại (03/12/2026)
+
+Xem [FIX_TTS_2026-12-03.md](FIX_TTS_2026-12-03.md) để kiểm tra độc lập đường VoiceTalk của camera và đường Home Assistant Wyoming TTS, cũng như lưu ý **phải rebuild image** để áp dụng bản vá.

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cctype>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hcnetsdk_common.h"
@@ -77,7 +78,7 @@ public:
           start_delay_ms_(env_int("VOICE_START_DELAY_MS", 120)),
           end_delay_ms_(env_int("VOICE_END_DELAY_MS", 80)),
           reopen_guard_ms_(env_int("VOICE_REOPEN_GUARD_MS", 1250)),
-          has_last_stop_(false), stream_handle_(-1) {
+          has_last_stop_(false), stream_handle_(-1), has_next_stream_frame_(false) {
         if (sample_rate_ < 8000 || sample_rate_ > 48000) sample_rate_ = 16000;
         if (start_delay_ms_ < 0) start_delay_ms_ = 0;
         if (start_delay_ms_ > 2000) start_delay_ms_ = 2000;
@@ -211,6 +212,7 @@ public:
             error = "voice start failed error=" + std::to_string((unsigned int)NET_DVR_GetLastError());
             return false;
         }
+        has_next_stream_frame_ = false;
         if (start_delay_ms_ > 0) usleep((useconds_t)start_delay_ms_ * 1000U);
         return true;
     }
@@ -218,10 +220,21 @@ public:
     bool stream_frame(const std::vector<unsigned char> &frame, std::string &error) {
         if (stream_handle_ < 0) { error = "stream not started"; return false; }
         if (frame.empty()) { error = "empty frame"; return false; }
+        // PCM -> AAC is produced by a second ffmpeg process. Pipe buffering can
+        // release multiple frames at once even when the input was read with -re.
+        // HCNetSDK expects voice packets at roughly real-time cadence. Do not
+        // burst the whole buffer into the camera speaker.
+        const auto now = std::chrono::steady_clock::now();
+        if (!has_next_stream_frame_ || next_stream_frame_ < now - std::chrono::milliseconds(200)) {
+            next_stream_frame_ = now;
+            has_next_stream_frame_ = true;
+        }
+        std::this_thread::sleep_until(next_stream_frame_);
         if (!NET_DVR_VoiceComSendData(stream_handle_, (char *)frame.data(), (DWORD)frame.size())) {
             error = "send failed error=" + std::to_string((unsigned int)NET_DVR_GetLastError());
             return false;
         }
+        next_stream_frame_ += std::chrono::microseconds(1024LL * 1000000LL / sample_rate_);
         return true;
     }
 
@@ -231,6 +244,7 @@ public:
         if (end_delay_ms_ > 0) usleep((useconds_t)end_delay_ms_ * 1000U);
         BOOL ok = NET_DVR_StopVoiceCom(stream_handle_);
         stream_handle_ = -1;
+        has_next_stream_frame_ = false;
         last_stop_ = std::chrono::steady_clock::now();
         has_last_stop_ = true;
         if (!ok) {
@@ -311,6 +325,8 @@ private:
     std::chrono::steady_clock::time_point last_stop_;
     bool has_last_stop_;
     LONG stream_handle_;
+    std::chrono::steady_clock::time_point next_stream_frame_;
+    bool has_next_stream_frame_;
 };
 
 static bool hex_decode(const char *text, std::vector<unsigned char> &out) {

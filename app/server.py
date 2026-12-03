@@ -675,6 +675,9 @@ class StreamingMediaSource:
                 "-rw_timeout", "15000000",
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
+                # Retry a short-lived HA proxy 5XX, but never loop indefinitely.
+                "-reconnect_on_http_error", "500,502,503,504",
+                "-reconnect_max_retries", "2",
                 "-reconnect_delay_max", "2",
             ]
         # -re prevents file/HTTP sources from being pushed faster than real time
@@ -705,7 +708,15 @@ class StreamingMediaSource:
         chunk = proc.stdout.read(MEDIA_STREAM_CHUNK)
         if chunk:
             return chunk
-        rc = proc.poll()
+        # EOF on stdout can arrive before the process and stderr-reader finish.
+        # Waiting briefly preserves the actionable HTTP/codec error instead of
+        # reporting a misleading "rc=None".
+        try:
+            rc = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            rc = proc.poll()
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
         detail = self._error_text()
         raise RuntimeError(
             detail or f"ffmpeg media stream ended before audio became available (rc={rc})"
@@ -1013,6 +1024,45 @@ class PersistentCameraSender:
 
         raise RuntimeError(self.last_error or "HCNetSDK playback failed")
 
+    def _start_stream_locked(self) -> subprocess.Popen[str]:
+        """Recover a failed VoiceTalk start with a fresh SDK login/worker.
+
+        A persistent worker can stay logged in long after a camera reconnects.
+        The file-based PLAY path already recreates its worker on errors; the
+        streaming path previously never did, causing repeated error=29 failures.
+        Caller must hold command_lock.
+        """
+        for attempt in range(2):
+            if self.stop_requested.is_set():
+                raise PlaybackStopped("playback stopped")
+            self._ensure_started()
+            proc = self.proc
+            if proc is None or proc.stdin is None:
+                raise RuntimeError("HCNetSDK worker is unavailable")
+            try:
+                proc.stdin.write("STREAM_BEGIN\n")
+                proc.stdin.flush()
+                line = self._next_response(proc, SENDER_START_TIMEOUT + 5)
+            except queue.Empty:
+                line = "timed out waiting for STREAM_READY"
+            except (OSError, RuntimeError, ValueError) as exc:
+                line = f"SDK worker failed: {exc}"
+
+            if line == "STREAM_READY":
+                self.last_error = None
+                return proc
+
+            self.last_error = line
+            # Always close the failed SDK session. The next attempt starts a
+            # fresh process and fresh camera login, not a stale stream handle.
+            self._stop_process()
+            if attempt == 0:
+                log(f"[{self.camera_id}] STREAM_BEGIN failed ({line}); reconnecting once")
+                time.sleep(max(0.5, VOICE_REOPEN_GUARD_MS / 1000.0))
+            else:
+                raise RuntimeError(f"HCNetSDK intercom start failed after reconnect: {line}")
+        raise RuntimeError("HCNetSDK intercom start failed")
+
     def play_stream_pcm(self, chunks, *, input_rate: int = 8000, clear_stop: bool = True) -> dict[str, Any]:
         """Encode a live PCM16 stream to AAC and keep one HCNetSDK VoiceTalk open."""
         started = time.monotonic()
@@ -1020,25 +1070,20 @@ class PersistentCameraSender:
             if clear_stop:
                 self.stop_requested.clear()
             self._wait_after_forced_stop()
-            self._ensure_started()
-            proc = self.proc
-            if proc is None or proc.stdin is None:
-                raise RuntimeError("HCNetSDK worker is unavailable")
-            proc.stdin.write("STREAM_BEGIN\n"); proc.stdin.flush()
-            try:
-                line = self._next_response(proc, SENDER_START_TIMEOUT + 5)
-            except queue.Empty as exc:
-                raise RuntimeError("HCNetSDK intercom stream did not start") from exc
-            if line != "STREAM_READY":
-                raise RuntimeError(f"HCNetSDK intercom start failed: {line}")
+            proc = self._start_stream_locked()
 
-            ff = subprocess.Popen([SETTINGS.ffmpeg, "-hide_banner", "-loglevel", "error",
+            try:
+                ff = subprocess.Popen([SETTINGS.ffmpeg, "-hide_banner", "-loglevel", "error",
                                    "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer",
                                    "-f", "s16le", "-ar", str(input_rate), "-ac", "1", "-i", "pipe:0",
                                    "-ar", str(self.cfg.get("sample_rate", SETTINGS.tts_sample_rate)),
                                    "-c:a", "aac", "-b:a", str(self.cfg.get("bitrate", SETTINGS.tts_bitrate)),
                                    "-f", "adts", "-flush_packets", "1", "pipe:1"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except Exception:
+                # A failed encoder launch must not leave VoiceTalk open.
+                self._stop_process()
+                raise
             encoder_error: list[str] = []
             frames_sent = 0
 
@@ -1308,6 +1353,10 @@ class CameraWorker:
                 if LOG_SUCCESSFUL_JOBS:
                     log(f"[{job_id}] camera={self.camera_id} kind={kind} stage={stage} STOPPED")
             except Exception as exc:
+                if stage.endswith("_stream_playback"):
+                    # Stream failure may leave STREAM_END/SDK replies unread or
+                    # VoiceTalk open; discard the session before the next job.
+                    self.sender.stop_current()
                 if self._is_cancelled(job_id):
                     mark_job_stage(job_id, "stopped_ms")
                     self._finish_current(job_id, status="stopped", error_stage=stage)
