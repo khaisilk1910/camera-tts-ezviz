@@ -2,7 +2,7 @@
 import io
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from test_server_queue_race import _import_server_without_web_dependencies
 
@@ -87,6 +87,24 @@ class StreamRecoveryTests(unittest.TestCase):
         with self.assertRaises(self.server.PlaybackStopped):
             sender._start_stream_locked()
         self.assertFalse(sender.processes)
+
+    def test_http_media_stream_uses_ffmpeg_44_compatible_options(self):
+        source = self.server.StreamingMediaSource({
+            "url": "http://127.0.0.1:8123/api/tts_proxy/sample.mp3",
+            "gain_db": 4,
+            "sample_rate": 16000,
+        })
+        fake = MagicMock()
+        fake.stderr = io.BytesIO(b"")
+        fake.stdout = io.BytesIO(b"")
+        fake.poll.return_value = 0
+        with patch.object(self.server.subprocess, "Popen", return_value=fake) as popen:
+            source.start()
+            argv = popen.call_args.args[0]
+            self.assertNotIn("-reconnect_max_retries", argv)
+            for option in ("-reconnect", "-reconnect_streamed", "-reconnect_on_http_error", "-reconnect_delay_max"):
+                self.assertIn(option, argv)
+        source.stop()
 
     def test_empty_ffmpeg_output_waits_for_stderr_before_reporting(self):
         source = self.server.StreamingMediaSource({})

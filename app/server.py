@@ -677,7 +677,8 @@ class StreamingMediaSource:
                 "-reconnect_streamed", "1",
                 # Retry a short-lived HA proxy 5XX, but never loop indefinitely.
                 "-reconnect_on_http_error", "500,502,503,504",
-                "-reconnect_max_retries", "2",
+                # FFmpeg 4.4 (Ubuntu 22.04) lacks reconnect_max_retries.
+                # reconnect_delay_max bounds retry backoff on this version.
                 "-reconnect_delay_max", "2",
             ]
         # -re prevents file/HTTP sources from being pushed faster than real time
